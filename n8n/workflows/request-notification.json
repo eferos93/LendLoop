@@ -1,0 +1,488 @@
+{
+  "id": "lendloopNotify01",
+  "name": "LendLoop – Request notification",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Request notification\nConvex POSTs a signed event whenever a borrow request is created or changes status.\n\n1. **Compute signature**: HMAC-SHA256 of the *raw* body, keyed by the *Convex → n8n* Crypto credential (the secret never appears in this JSON).\n2. **Verify request**: constant-time compare with `X-LendLoop-Signature`, ±5 min freshness, payload shape. Invalid → 401/400.\n3. **Accept (202)** immediately, then **Drop redeliveries** (dedupe on `eventId` across executions, so Convex retries never double-send).\n4. **Send email** retries 3× (Mailpit locally). Success or failure is reported back to Convex with a signed, idempotent write-back.\n\nAny unexpected failure runs **LendLoop – Error handler**.",
+        "height": 300,
+        "width": 760,
+        "color": 7
+      },
+      "id": "2445fc61-b2a8-5a7d-924d-f75c441fb6f2",
+      "name": "About this workflow",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        -380
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop/request-events",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "b79f13b7-c662-5665-a197-c0e3c04032c3",
+      "name": "Convex event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "e08135ca-c1e4-5bb6-809e-8e109a378efc"
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "type": "SHA256",
+        "dataPropertyName": "expectedSignature",
+        "encoding": "hex"
+      },
+      "id": "bd277f3a-1f2a-5096-bc75-14d9030bffa9",
+      "name": "Compute signature",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "llCryptoInbound1",
+          "name": "LendLoop · Convex → n8n signing key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// \"Compute signature\" HMACs the exact request bytes with the \"Convex → n8n\"\n// Crypto credential. This node only compares the result with the header (in\n// constant time) and validates freshness and shape. It never sees the secret.\nconst TOLERANCE_MS = 5 * 60 * 1000;\nconst EVENT_TYPES = ['request.created', 'request.approved', 'request.declined', 'request.cancelled', 'loan.returned'];\n\nfunction constantTimeEqual(a, b) {\n  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;\n  let diff = 0;\n  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return diff === 0;\n}\n\nconst headers = $json.headers ?? {};\nconst body = $json.body ?? {};\nlet reason = null;\nif (!constantTimeEqual(String(headers['x-lendloop-signature'] ?? ''), `sha256=${$json.expectedSignature}`)) {\n  reason = 'invalid_signature';\n} else if (body.type !== 'lendloop.notification' || body.version !== 1) {\n  reason = 'unsupported_payload';\n} else if (typeof body.sentAt !== 'number' || Math.abs(Date.now() - body.sentAt) > TOLERANCE_MS) {\n  reason = 'stale_request';\n} else if (typeof body.eventId !== 'string' || !EVENT_TYPES.includes(body.eventType) || typeof body.recipient?.email !== 'string') {\n  reason = 'invalid_payload';\n}\n\nreturn {\n  json: {\n    ok: reason === null,\n    reason,\n    status: reason === null ? 202 : ['invalid_signature', 'stale_request'].includes(reason) ? 401 : 400,\n    // Only verified payloads continue down the workflow.\n    event: reason === null ? body : null,\n  },\n};\n"
+      },
+      "id": "bf45c152-410d-5cf9-9ddb-2ed7c4bae165",
+      "name": "Verify request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "61060994-8873-5b0d-8a2f-8c43684a1eac",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3bb9602d-8f88-5eac-9573-14ca88cad8fe",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        660,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: $json.reason } }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      },
+      "id": "23424170-a72b-5375-ae7e-88bd7faeb5f0",
+      "name": "Reject",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        880,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { accepted: true, eventId: $json.event.eventId } }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "02f16d75-eff5-5d87-9b2a-b9eeef2a3810",
+      "name": "Accept (202)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        880,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "removeItemsSeenInPreviousExecutions",
+        "logic": "removeItemsWithAlreadySeenKeyValues",
+        "dedupeValue": "={{ $json.event.eventId }}",
+        "options": {
+          "scope": "workflow",
+          "historySize": 10000
+        }
+      },
+      "id": "b3a63327-2a0a-52e5-b7d0-7b533fd40854",
+      "name": "Drop redeliveries",
+      "type": "n8n-nodes-base.removeDuplicates",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "4f3bf793-751e-5ab0-ab35-bda9f0397f90",
+              "name": "convexSiteUrl",
+              "value": "http://host.docker.internal:3211",
+              "type": "string"
+            },
+            {
+              "id": "1c073f2b-4872-5b55-8de2-7a4dbf86d9a4",
+              "name": "fromEmail",
+              "value": "LendLoop <notifications@lendloop.example>",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "include": "all",
+        "options": {}
+      },
+      "id": "5c2d64d3-4ce4-50cc-9be9-092e0900b91e",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1320,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const esc = (s) => String(s).replace(/[&<>\"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' })[c]);\nconst oneLine = (s) => String(s).replace(/[\\r\\n]+/g, ' ').trim();\nconst fmt = (iso) => {\n  const [y, m, d] = iso.split('-').map(Number);\n  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });\n};\n\n// Builds the email from the verified event. Every value from users is\n// HTML-escaped, and the subject is forced onto one line (no header injection).\nconst e = $json.event;\nconst dates = e.loan.startDate === e.loan.endDate ? fmt(e.loan.startDate) : `${fmt(e.loan.startDate)} – ${fmt(e.loan.endDate)}`;\nconst who = e.counterpart.firstName;\nconst tool = e.tool.name;\n\nconst templates = {\n  'request.created': { subject: `${who} wants to borrow your ${tool}`, intro: `${who} would like to borrow your ${tool} (${dates}).`, cta: 'Review the request' },\n  'request.approved': { subject: `Approved: ${tool} (${dates})`, intro: `Good news! ${who} approved your request to borrow the ${tool} (${dates}). You can now see each other's email address in LendLoop to arrange the pickup.`, cta: 'View your loan' },\n  'request.declined': { subject: `Request declined: ${tool}`, intro: `${who} can't lend the ${tool} for ${dates}.`, cta: 'Find another tool' },\n  'request.cancelled': { subject: `Request cancelled: ${tool}`, intro: `${who} cancelled the request for your ${tool} (${dates}).`, cta: 'Open LendLoop' },\n  'loan.returned': { subject: `Thanks for returning the ${tool}`, intro: `${who} confirmed the ${tool} is back. Thanks for borrowing responsibly!`, cta: 'Open LendLoop' },\n};\nconst t = templates[e.eventType];\nconst greeting = `Hi ${e.recipient.firstName},`;\nconst reason = e.reason ? `Reason: ${e.reason}` : null;\n\nconst text = [greeting, '', t.intro, ...(reason ? ['', reason] : []), '', `${t.cta}: ${e.actionUrl}`, '', '— LendLoop'].join('\\n');\nconst html = [\n  `<p>${esc(greeting)}</p>`,\n  `<p>${esc(t.intro)}</p>`,\n  reason ? `<p><em>${esc(reason)}</em></p>` : '',\n  `<p><a href=\"${esc(e.actionUrl)}\">${esc(t.cta)}</a></p>`,\n  '<p style=\"color:#6b7280;font-size:12px\">— LendLoop · You get this email because you use LendLoop.</p>',\n].join('');\n\nreturn { json: { eventId: e.eventId, to: e.recipient.email, subject: oneLine(t.subject), text, html } };\n"
+      },
+      "id": "07702cce-5e78-5ea9-a053-053f101fb6ee",
+      "name": "Compose email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $('Config').first().json.fromEmail }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "both",
+        "text": "={{ $json.text }}",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "a81e9e8b-c74c-5efa-9f2d-7f4d93e54eb4",
+      "name": "Send email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1760,
+        -80
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "llSmtpMailpit001",
+          "name": "Mailpit (local SMTP)"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Signed write-back to Convex (idempotent on the Convex side).\nconst nonce = Array.from({ length: 32 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)]).join('');\nconst source = $('Compose email').item.json;\nconst body = JSON.stringify({\n  type: 'notification.result',\n  sentAt: Date.now(),\n  nonce,\n  eventId: source.eventId,\n  status: 'sent',\n  error: null,\n  executionId: $execution.id,\n});\nreturn { json: { body } };\n"
+      },
+      "id": "5e51adb2-74fd-58cd-9675-533a6c4f372c",
+      "name": "Result: sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Signed write-back to Convex (idempotent on the Convex side).\nconst nonce = Array.from({ length: 32 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)]).join('');\nconst source = $('Compose email').item.json;\nconst err = $json.error;\nconst error = String((typeof err === 'string' ? err : err?.message) ?? 'Email could not be sent').slice(0, 300);\nconst body = JSON.stringify({\n  type: 'notification.result',\n  sentAt: Date.now(),\n  nonce,\n  eventId: source.eventId,\n  status: 'failed',\n  error: error,\n  executionId: $execution.id,\n});\nreturn { json: { body } };\n"
+      },
+      "id": "d3cfdde2-5dfe-539c-b7f3-80f34d3dee1c",
+      "name": "Result: failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "binaryData": false,
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "signature",
+        "encoding": "hex"
+      },
+      "id": "2084fb06-57b6-55d7-8369-94b56ff6c07d",
+      "name": "Sign result",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -80
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "llCryptoOutbnd01",
+          "name": "LendLoop · n8n → Convex signing key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.convexSiteUrl }}/automation/notifications/result",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-signature",
+              "value": "=sha256={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "e429959d-b847-587e-aeda-482001d65fc2",
+      "name": "Report to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2420,
+        -80
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Convex event": {
+      "main": [
+        [
+          {
+            "node": "Compute signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute signature": {
+      "main": [
+        [
+          {
+            "node": "Verify request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify request": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Accept (202)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accept (202)": {
+      "main": [
+        [
+          {
+            "node": "Drop redeliveries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Drop redeliveries": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Compose email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose email": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email": {
+      "main": [
+        [
+          {
+            "node": "Result: sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result: failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result: sent": {
+      "main": [
+        [
+          {
+            "node": "Sign result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result: failed": {
+      "main": [
+        [
+          {
+            "node": "Sign result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign result": {
+      "main": [
+        [
+          {
+            "node": "Report to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "lendloopErrors01"
+  },
+  "pinData": {},
+  "tags": []
+}

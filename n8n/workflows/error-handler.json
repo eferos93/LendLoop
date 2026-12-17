@@ -1,0 +1,241 @@
+{
+  "id": "lendloopErrors01",
+  "name": "LendLoop – Error handler",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Error handler\nSet as the error workflow of the other LendLoop workflows. When an execution fails after its retries:\n\n1. **Record failure in Convex**: a signed POST, so the failure appears in the app's admin *Automation* tab (failures are never silent).\n2. **Alert ops**: an email to the operators (Mailpit locally).\n\nBoth steps continue on error, so one broken channel cannot hide the other.",
+        "height": 240,
+        "width": 660,
+        "color": 7
+      },
+      "id": "fe9f08e6-86c5-5f24-ad84-fecd44ec3ba0",
+      "name": "About this workflow",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        -340
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "d0a8803c-8cb6-5906-8dc6-54e0ae36ddda",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "139e8844-53dd-5478-830f-9210ac83da01",
+              "name": "convexSiteUrl",
+              "value": "http://host.docker.internal:3211",
+              "type": "string"
+            },
+            {
+              "id": "d0e2e3c5-cbd8-5c56-a278-ccb359a5e8c6",
+              "name": "fromEmail",
+              "value": "LendLoop <notifications@lendloop.example>",
+              "type": "string"
+            },
+            {
+              "id": "4c11bacd-304a-515c-92b4-a481d44777c0",
+              "name": "opsEmail",
+              "value": "ops@lendloop.example",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "include": "all",
+        "options": {}
+      },
+      "id": "84aca47a-ec49-5e03-9dc2-d995107613da",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalises the Error Trigger payload (execution errors and trigger errors)\n// into a signed failure record for Convex, plus an alert email for operators.\nconst nonce = Array.from({ length: 32 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)]).join('');\nconst execution = $json.execution ?? {};\nconst workflow = $json.workflow ?? {};\nconst trigger = $json.trigger;\nconst err = execution.error ?? trigger?.error ?? {};\n// NodeApiError carries the HTTP status and the service's explanation separately.\nconst message = [err.httpCode ? `HTTP ${err.httpCode}` : null, err.message ?? 'Unknown error', err.description]\n  .filter(Boolean)\n  .join(' · ')\n  .slice(0, 500);\nconst lastNode = execution.lastNodeExecuted ?? trigger?.error?.node?.name ?? null;\nconst workflowName = String(workflow.name ?? 'Unknown workflow');\n\nconst body = JSON.stringify({\n  type: 'automation.failure',\n  sentAt: Date.now(),\n  nonce,\n  workflowName,\n  workflowId: workflow.id ?? null,\n  executionId: execution.id ?? null,\n  executionUrl: execution.url ?? null,\n  lastNode,\n  message,\n});\n\nconst alertText = [\n  `Workflow: ${workflowName}`,\n  `Failed node: ${lastNode ?? 'n/a'}`,\n  `Error: ${message}`,\n  execution.url ? `Execution: ${execution.url}` : 'Execution: not saved (trigger error)',\n].join('\\n');\n\nreturn { json: { body, alertSubject: `[LendLoop] Automation failed: ${workflowName}`.replace(/[\\r\\n]+/g, ' '), alertText } };\n"
+      },
+      "id": "7515ec71-0b9b-526a-8849-6c5890337dca",
+      "name": "Build failure report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "binaryData": false,
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "signature",
+        "encoding": "hex"
+      },
+      "id": "55b46835-95a6-56ac-b7f4-76b2a34b7b3f",
+      "name": "Sign report",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "llCryptoOutbnd01",
+          "name": "LendLoop · n8n → Convex signing key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.convexSiteUrl }}/automation/failures",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-signature",
+              "value": "=sha256={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "4d682493-cca9-5648-819e-091744baab5f",
+      "name": "Record failure in Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        880,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $('Config').first().json.fromEmail }}",
+        "toEmail": "={{ $('Config').first().json.opsEmail }}",
+        "subject": "={{ $('Build failure report').first().json.alertSubject }}",
+        "emailFormat": "both",
+        "text": "={{ $('Build failure report').first().json.alertText }}",
+        "html": "=<pre style=\"font-family:ui-monospace,monospace\">{{ $('Build failure report').first().json.alertText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }}</pre>",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "426336e1-1532-5570-95fc-ce65a45ef355",
+      "name": "Alert ops",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1100,
+        0
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "llSmtpMailpit001",
+          "name": "Mailpit (local SMTP)"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Build failure report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build failure report": {
+      "main": [
+        [
+          {
+            "node": "Sign report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign report": {
+      "main": [
+        [
+          {
+            "node": "Record failure in Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record failure in Convex": {
+      "main": [
+        [
+          {
+            "node": "Alert ops",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "tags": []
+}

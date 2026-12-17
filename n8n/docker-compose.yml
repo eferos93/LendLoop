@@ -1,0 +1,120 @@
+# LendLoop automation stack for local development: n8n + Mailpit.
+#
+#   npm run setup     # once: generates n8n/.env (secrets, owner login)
+#   npm run n8n:up    # starts everything; workflows are imported and published
+#
+# n8n: http://localhost:5678 (login in n8n/.env) · Mailpit inbox: http://localhost:8025
+# Both bind to 127.0.0.1 only; nothing is exposed to the network.
+name: lendloop
+
+x-n8n-image: &n8n-image docker.io/n8nio/n8n:${N8N_VERSION:-3.6.4}
+
+# Shared by the n8n server and the one-shot provisioning container, which work
+# on the same SQLite database in the n8n-data volume.
+x-n8n-env: &n8n-env
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Run `npm run setup` first}
+  GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+  TZ: ${GENERIC_TIMEZONE:-UTC}
+  # Owner account is provisioned from env: no manual sign-up screen.
+  N8N_INSTANCE_OWNER_MANAGED_BY_ENV: "true"
+  N8N_INSTANCE_OWNER_EMAIL: ${N8N_OWNER_EMAIL:?Run `npm run setup` first}
+  N8N_INSTANCE_OWNER_FIRST_NAME: LendLoop
+  N8N_INSTANCE_OWNER_LAST_NAME: Admin
+  N8N_INSTANCE_OWNER_PASSWORD_HASH: ${N8N_OWNER_PASSWORD_HASH:?Run `npm run setup` first}
+  N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+  N8N_DIAGNOSTICS_ENABLED: "false"
+  N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+  N8N_PERSONALIZATION_ENABLED: "false"
+  N8N_TEMPLATES_ENABLED: "false"
+
+services:
+  mailpit:
+    image: docker.io/axllent/mailpit:${MAILPIT_VERSION:-v1.35.1}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8025:8025" # inbox UI; SMTP (1025) stays on the internal network
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
+      MP_MAX_MESSAGES: "500"
+      MP_DATABASE: /data/mailpit.db # keep the inbox across restarts
+      TZ: ${GENERIC_TIMEZONE:-UTC}
+    volumes:
+      - mailpit-data:/data
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  # Imports credentials (built from env) and the workflows in ./workflows, then
+  # publishes them. Runs once n8n is healthy: n8n 3 creates its data-encryption
+  # key on the server's first start, and credential import needs that key.
+  # See provision/provision.sh.
+  n8n-provision:
+    image: *n8n-image
+    restart: "no"
+    depends_on:
+      n8n:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/provision/provision.sh"]
+    environment:
+      <<: *n8n-env
+      LENDLOOP_CONVEX_TO_N8N_SECRET: ${CONVEX_TO_N8N_SIGNING_SECRET:?Run `npm run setup` first}
+      LENDLOOP_N8N_TO_CONVEX_SECRET: ${N8N_TO_CONVEX_SIGNING_SECRET:?Run `npm run setup` first}
+    volumes:
+      - n8n-data:/home/node/.n8n
+      - ./workflows:/workflows:ro
+      - ./provision:/provision:ro
+
+  n8n:
+    image: *n8n-image
+    restart: unless-stopped
+    depends_on:
+      mailpit:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5678:5678"
+    extra_hosts:
+      # Lets n8n reach the Convex backend on the host (Docker Desktop provides
+      # this name already; the mapping makes it work on Linux too).
+      - "host.docker.internal:host-gateway"
+    environment:
+      <<: *n8n-env
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      N8N_WEBHOOK_URL: http://localhost:5678/
+      N8N_EDITOR_BASE_URL: http://localhost:5678/
+      # Plain-http localhost only. Behind TLS in production, remove this line.
+      N8N_SECURE_COOKIE: "false"
+      # --- hardening ---------------------------------------------------------
+      # Workflows cannot read env vars: secrets live in encrypted credentials.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      # Block outbound requests to private/internal addresses, except the two
+      # hosts these workflows need (Convex on the host, Mailpit).
+      N8N_SSRF_PROTECTION_ENABLED: "true"
+      N8N_SSRF_ALLOWED_HOSTNAMES: host.docker.internal,mailpit
+      # Provisioning uses the CLI; the REST API is not needed.
+      N8N_PUBLIC_API_DISABLED: "true"
+      # --- data minimisation -------------------------------------------------
+      # Successful runs (which contain email addresses) are not stored. Failed
+      # runs are kept for debugging and pruned after 7 days.
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_ON_ERROR: all
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "false"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "168"
+      N8N_LOG_LEVEL: info
+    volumes:
+      - n8n-data:/home/node/.n8n
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+volumes:
+  n8n-data:
+  mailpit-data:
